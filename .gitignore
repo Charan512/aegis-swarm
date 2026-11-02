@@ -1,0 +1,27 @@
+# secrets
+.env
+backend/.env
+.env.*
+!.env.example
+
+# python
+.venv/
+backend/.venv/
+__pycache__/
+*.pyc
+
+# local data
+backend/uploads/
+backend/aegis.db
+*.db
+
+# node / next
+node_modules/
+.next/
+frontend/.next/
+out/
+next-env.d.ts
+
+# logs and OS files
+*.log
+.DS_Store

@@ -1,0 +1,12 @@
+fastapi
+uvicorn
+sqlalchemy
+python-dotenv
+google-generativeai
+langgraph
+langchain-core
+semgrep
+python-multipart
+aiofiles
+watchfiles
+groq

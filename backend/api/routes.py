@@ -1,5 +1,9 @@
+import difflib
 import io
+import json
+import logging
 import os
+import queue
 import re
 import shutil
 import urllib.error
@@ -9,17 +13,27 @@ import uuid
 import zipfile
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
-from fastapi.responses import Response
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from api.report_html import render_report, safe_filename
-from db.database import BACKEND_DIR, get_db
+from api.sarif import render_sarif
+from db.database import BACKEND_DIR, SessionLocal, get_db
 from db.models import AttackChain, Finding, GeneratedTest, Project
-from orchestrator.graph import run_scan
+from orchestrator.graph import compute_score, run_scan
+from queue_client import (
+    CHANNEL_PREFIX,
+    enqueue_scan,
+    get_redis,
+    local_subscription,
+    publish_progress,
+    redis_configured,
+)
 
 router = APIRouter()
+logger = logging.getLogger("aegis.api")
 
 UPLOAD_DIR = (BACKEND_DIR / os.getenv("UPLOAD_DIR", "./uploads")).resolve()
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
@@ -30,7 +44,10 @@ SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
 def _project_dict(p: Project) -> dict:
     return {
-        "id": p.id, "name": p.name, "status": p.status, "repo_path": p.repo_path,
+        "id": p.id, "name": p.name, "status": p.status,
+        "current_stage": p.current_stage, "progress_message": p.progress_message,
+        "source_url": p.source_url,
+        "repo_path": p.repo_path,
         "created_at": p.created_at.isoformat() if p.created_at else None,
         "launch_score": p.launch_score,
     }
@@ -40,7 +57,7 @@ def _finding_dict(f: Finding) -> dict:
     return {
         "id": f.id, "project_id": f.project_id, "agent": f.agent, "severity": f.severity,
         "title": f.title, "description": f.description, "file_path": f.file_path,
-        "line_number": f.line_number,
+        "line_number": f.line_number, "status": getattr(f, "status", None) or "open",
         "created_at": f.created_at.isoformat() if f.created_at else None,
         "fix_before": f.fix_before, "fix_after": f.fix_after,
         "fix_explanation": f.fix_explanation, "fix_effort": f.fix_effort,
@@ -136,11 +153,30 @@ def _unwrap_single_root(dest: Path) -> None:
 
 @router.get("/health")
 def health():
-    return {"status": "ok", "version": "0.1.0"}
+    return {"status": "ok", "version": "0.2.0", "queue": "redis" if redis_configured() else "background"}
 
 
-@router.post("/projects")
+def _dispatch_scan(project_id: int, repo_path: str, background_tasks: BackgroundTasks) -> None:
+    publish_progress(project_id, stage="queued", status="scanning", message="Scan queued")
+    if redis_configured():
+        try:
+            enqueue_scan(project_id, repo_path)
+        except Exception as exc:
+            with SessionLocal() as db:
+                p = db.get(Project, project_id)
+                if p is not None:
+                    p.status = "failed"
+                    p.current_stage = "failed"
+                    p.progress_message = "Could not enqueue scan job"
+                    db.commit()
+            raise HTTPException(status_code=503, detail="Scan queue unavailable") from exc
+    else:
+        background_tasks.add_task(run_scan, project_id, repo_path)
+
+
+@router.post("/projects", status_code=202)
 def create_project(
+    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     name: str | None = Form(None),
     db: Session = Depends(get_db),
@@ -149,7 +185,7 @@ def create_project(
     if not filename.lower().endswith(".zip"):
         raise HTTPException(status_code=400, detail="Please upload a .zip file")
 
-    project = Project(name=name or Path(filename).stem, status="pending", repo_path="")
+    project = Project(name=name or Path(filename).stem, status="pending", current_stage="queued", repo_path="")
     db.add(project)
     db.commit()
     db.refresh(project)
@@ -172,6 +208,7 @@ def create_project(
         _unwrap_single_root(extract_dir)
     except HTTPException:
         project.status = "failed"
+        project.current_stage = "failed"
         db.commit()
         shutil.rmtree(extract_dir, ignore_errors=True)
         raise
@@ -180,9 +217,8 @@ def create_project(
     project.status = "scanning"
     db.commit()
 
-    run_scan(project.id, str(extract_dir))  # synchronous for now
-    db.refresh(project)
-    return {"project_id": project.id, "status": project.status}
+    _dispatch_scan(project.id, str(extract_dir), background_tasks)
+    return {"project_id": project.id, "status": project.status, "name": project.name}
 
 
 GITHUB_MAX_BYTES = 50 * 1024 * 1024
@@ -231,7 +267,7 @@ def _download_github_zip(owner: str, repo: str, dest: Path) -> None:
     opener = urllib.request.build_opener(_GithubRedirects)
     too_large = HTTPException(status_code=413, detail="Repository too large to scan")
     try:
-        with opener.open(request, timeout=30) as resp:
+        with opener.open(request, timeout=60) as resp:
             declared = resp.headers.get("Content-Length")
             if declared and declared.isdigit() and int(declared) > GITHUB_MAX_BYTES:
                 raise too_large
@@ -249,13 +285,22 @@ def _download_github_zip(owner: str, repo: str, dest: Path) -> None:
             raise HTTPException(status_code=401, detail="GitHub rejected the access token (GITHUB_TOKEN)") from exc
         if exc.code in (403, 429):
             raise HTTPException(status_code=429, detail="GitHub rate limit reached. Set GITHUB_TOKEN for a higher limit.") from exc
+        logger.warning("GitHub HTTP error for %s/%s: %s", owner, repo, exc.code)
         raise HTTPException(status_code=502, detail=f"GitHub returned an error ({exc.code})") from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise HTTPException(status_code=502, detail="Could not reach GitHub") from exc
+    except TimeoutError as exc:
+        logger.warning("GitHub download timed out for %s/%s: %s", owner, repo, exc)
+        raise HTTPException(status_code=504, detail="Timed out downloading repository from GitHub") from exc
+    except (urllib.error.URLError, OSError) as exc:
+        logger.warning("GitHub download failed for %s/%s: %s", owner, repo, exc)
+        raise HTTPException(status_code=502, detail=f"Could not reach GitHub ({type(exc).__name__})") from exc
 
 
-@router.post("/projects/github")
-def create_project_from_github(body: GithubScanRequest, db: Session = Depends(get_db)):
+@router.post("/projects/github", status_code=202)
+def create_project_from_github(
+    body: GithubScanRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
     owner, repo = _parse_github_url(body.github_url)
     name = (body.name or "").strip()[:80] or repo
 
@@ -266,7 +311,10 @@ def create_project_from_github(body: GithubScanRequest, db: Session = Depends(ge
         if not zipfile.is_zipfile(tmp_zip):
             raise HTTPException(status_code=502, detail="GitHub did not return a valid zip archive")
 
-        project = Project(name=name, status="pending", repo_path="")  # created only after a good download
+        project = Project(
+            name=name, status="pending", current_stage="queued",
+            source_url=body.github_url.strip(), repo_path="",
+        )  # created only after a good download
         db.add(project)
         db.commit()
         db.refresh(project)
@@ -283,6 +331,7 @@ def create_project_from_github(body: GithubScanRequest, db: Session = Depends(ge
         _unwrap_single_root(extract_dir)
     except BaseException:
         project.status = "failed"
+        project.current_stage = "failed"
         db.commit()
         shutil.rmtree(extract_dir, ignore_errors=True)
         tmp_zip.unlink(missing_ok=True)
@@ -292,8 +341,7 @@ def create_project_from_github(body: GithubScanRequest, db: Session = Depends(ge
     project.status = "scanning"
     db.commit()
 
-    run_scan(project.id, str(extract_dir))  # synchronous, same pipeline as POST /projects
-    db.refresh(project)
+    _dispatch_scan(project.id, str(extract_dir), background_tasks)
     return {"project_id": project.id, "status": project.status, "name": project.name}
 
 
@@ -302,11 +350,103 @@ def list_projects(db: Session = Depends(get_db)):
     rows = db.query(Project).order_by(Project.id.desc()).all()
     return [
         {
-            "id": p.id, "name": p.name, "status": p.status, "launch_score": p.launch_score,
+            "id": p.id, "name": p.name, "status": p.status,
+            "current_stage": p.current_stage, "source_url": p.source_url,
+            "launch_score": p.launch_score,
             "created_at": p.created_at.isoformat() if p.created_at else None,
         }
         for p in rows
     ]
+
+
+@router.delete("/projects/{project_id}")
+def delete_project(project_id: int, db: Session = Depends(get_db)):
+    project = _get_project(db, project_id)
+    db.query(AttackChain).filter(AttackChain.project_id == project_id).delete()
+    db.query(GeneratedTest).filter(GeneratedTest.project_id == project_id).delete()
+    db.query(Finding).filter(Finding.project_id == project_id).delete()
+    db.delete(project)
+    db.commit()
+
+    shutil.rmtree(UPLOAD_DIR / f"project_{project_id}", ignore_errors=True)
+    (UPLOAD_DIR / f"project_{project_id}.zip").unlink(missing_ok=True)
+    return {"deleted": True, "project_id": project_id}
+
+
+@router.post("/projects/{project_id}/rescan", status_code=202)
+def rescan_project(project_id: int, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
+    project = _get_project(db, project_id)
+    if project.status == "scanning":
+        raise HTTPException(status_code=409, detail="A scan is already running for this project")
+
+    extract_dir = UPLOAD_DIR / f"project_{project.id}"
+    if project.source_url:
+        owner, repo = _parse_github_url(project.source_url)
+        UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        tmp_zip = UPLOAD_DIR / f"github_{uuid.uuid4().hex}.zip"
+        try:
+            _download_github_zip(owner, repo, tmp_zip)
+            if not zipfile.is_zipfile(tmp_zip):
+                raise HTTPException(status_code=502, detail="GitHub did not return a valid zip archive")
+            shutil.rmtree(extract_dir, ignore_errors=True)
+            extract_dir.mkdir(parents=True, exist_ok=True)
+            zip_path = UPLOAD_DIR / f"project_{project.id}.zip"
+            tmp_zip.replace(zip_path)
+            _safe_extract(zip_path, extract_dir)
+            _unwrap_single_root(extract_dir)
+            project.repo_path = str(extract_dir)
+        except BaseException:
+            tmp_zip.unlink(missing_ok=True)
+            raise
+    elif not project.repo_path or not Path(project.repo_path).is_dir():
+        raise HTTPException(status_code=400, detail="Original project files are no longer on disk; please re-upload the archive")
+
+    db.query(AttackChain).filter(AttackChain.project_id == project_id).delete()
+    db.query(GeneratedTest).filter(GeneratedTest.project_id == project_id).delete()
+    db.query(Finding).filter(Finding.project_id == project_id).delete()
+    project.launch_score = None
+    project.status = "scanning"
+    project.current_stage = "queued"
+    project.progress_message = "Re-scan queued"
+    db.commit()
+
+    _dispatch_scan(project.id, project.repo_path, background_tasks)
+    return {"project_id": project.id, "status": project.status, "name": project.name}
+
+
+VALID_FINDING_STATUSES = {"open", "false_positive", "accepted_risk", "resolved"}
+
+
+class FindingStatusUpdate(BaseModel):
+    status: str
+
+
+@router.patch("/projects/{project_id}/findings/{finding_id}")
+def update_finding_status(
+    project_id: int,
+    finding_id: int,
+    body: FindingStatusUpdate,
+    db: Session = Depends(get_db),
+):
+    project = _get_project(db, project_id)
+    next_status = body.status.strip().lower()
+    if next_status not in VALID_FINDING_STATUSES:
+        raise HTTPException(status_code=400, detail=f"Invalid status; must be one of {sorted(VALID_FINDING_STATUSES)}")
+    finding = db.get(Finding, finding_id)
+    if not finding or finding.project_id != project_id:
+        raise HTTPException(status_code=404, detail="Finding not found")
+
+    finding.status = next_status
+    db.flush()
+    rows = (
+        db.query(Finding.id, Finding.agent, Finding.severity, Finding.file_path, Finding.line_number, Finding.status)
+        .filter(Finding.project_id == project_id, Finding.severity != "info")
+        .all()
+    )
+    project.launch_score = compute_score(rows)
+    db.commit()
+    db.refresh(finding)
+    return {"finding": _finding_dict(finding), "launch_score": project.launch_score}
 
 
 @router.get("/projects/{project_id}")
@@ -327,6 +467,147 @@ def get_chains(project_id: int, db: Session = Depends(get_db)):
     _get_project(db, project_id)
     rows = db.query(AttackChain).filter(AttackChain.project_id == project_id).order_by(AttackChain.id).all()
     return [_chain_dict(c) for c in rows]
+
+
+@router.get("/projects/{project_id}/events")
+def stream_project_events(project_id: int, db: Session = Depends(get_db)):
+    project = _get_project(db, project_id)
+    initial = {
+        "project_id": project.id,
+        "stage": project.current_stage or ("complete" if project.status == "complete" else "queued"),
+        "status": project.status,
+        "message": project.progress_message,
+    }
+
+    def event_stream():
+        yield f"data: {json.dumps(initial)}\n\n"
+        if initial["status"] in ("complete", "failed"):
+            return
+
+        if redis_configured():
+            client = get_redis()
+            pubsub = client.pubsub()
+            pubsub.subscribe(f"{CHANNEL_PREFIX}{project_id}")
+            try:
+                while True:
+                    msg = pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
+                    if msg and msg.get("data"):
+                        data = json.loads(msg["data"])
+                        yield f"data: {json.dumps(data)}\n\n"
+                        if data.get("status") in ("complete", "failed"):
+                            break
+                    else:
+                        with SessionLocal() as check_db:
+                            p = check_db.get(Project, project_id)
+                            if p and p.status in ("complete", "failed"):
+                                done = {
+                                    "project_id": p.id, "stage": p.current_stage or p.status,
+                                    "status": p.status, "message": p.progress_message,
+                                }
+                                yield f"data: {json.dumps(done)}\n\n"
+                                break
+                        yield ": heartbeat\n\n"
+            finally:
+                pubsub.close()
+        else:
+            with local_subscription(project_id) as q:
+                while True:
+                    try:
+                        data = q.get(timeout=1.0)
+                        yield f"data: {json.dumps(data)}\n\n"
+                        if data.get("status") in ("complete", "failed"):
+                            break
+                    except queue.Empty:
+                        with SessionLocal() as check_db:
+                            p = check_db.get(Project, project_id)
+                            if p and p.status in ("complete", "failed"):
+                                done = {
+                                    "project_id": p.id, "stage": p.current_stage or p.status,
+                                    "status": p.status, "message": p.progress_message,
+                                }
+                                yield f"data: {json.dumps(done)}\n\n"
+                                break
+                        yield ": heartbeat\n\n"
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.get("/projects/{project_id}/patches/download")
+def download_patches(project_id: int, db: Session = Depends(get_db)):
+    project = _get_project(db, project_id)
+    rows = (
+        db.query(Finding)
+        .filter(
+            Finding.project_id == project_id,
+            Finding.fix_before.isnot(None),
+            Finding.fix_after.isnot(None),
+        )
+        .order_by(Finding.id)
+        .all()
+    )
+    open_fixes = [f for f in rows if (getattr(f, "status", None) or "open") == "open"]
+    if not open_fixes:
+        raise HTTPException(status_code=404, detail="No remediation patches available for this project")
+
+    root = Path(project.repo_path) if project.repo_path else None
+    diffs: list[str] = []
+    for f in open_fixes:
+        rel = f.file_path or "unknown"
+        before_lines = (f.fix_before or "").splitlines(keepends=True)
+        after_lines = (f.fix_after or "").splitlines(keepends=True)
+        if before_lines and not before_lines[-1].endswith("\n"):
+            before_lines[-1] += "\n"
+        if after_lines and not after_lines[-1].endswith("\n"):
+            after_lines[-1] += "\n"
+
+        patched = False
+        if root and f.file_path:
+            candidate = (root / f.file_path).resolve()
+            if candidate.is_file() and candidate.is_relative_to(root.resolve()):
+                orig_text = candidate.read_text(encoding="utf-8", errors="ignore")
+                if f.fix_before in orig_text:
+                    new_text = orig_text.replace(f.fix_before, f.fix_after, 1)
+                    patch_lines = list(difflib.unified_diff(
+                        orig_text.splitlines(keepends=True),
+                        new_text.splitlines(keepends=True),
+                        fromfile=f"a/{rel}",
+                        tofile=f"b/{rel}",
+                    ))
+                    if patch_lines:
+                        diffs.append(f"# Finding #{f.id}: {f.title}\n" + "".join(patch_lines))
+                        patched = True
+
+        if not patched:
+            patch_lines = list(difflib.unified_diff(
+                before_lines,
+                after_lines,
+                fromfile=f"a/{rel}",
+                tofile=f"b/{rel}",
+            ))
+            if patch_lines:
+                diffs.append(f"# Finding #{f.id}: {f.title}\n" + "".join(patch_lines))
+
+    return Response(
+        content="\n".join(diffs).encode("utf-8"),
+        media_type="text/x-diff; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="aegis-fixes-{safe_filename(project.name)}.diff"'},
+    )
+
+
+@router.get("/projects/{project_id}/report/sarif")
+def download_sarif(project_id: int, db: Session = Depends(get_db)):
+    project = _get_project(db, project_id)
+    findings = get_findings(project_id, db)
+    sarif_doc = render_sarif(_project_dict(project), findings)
+    return Response(
+        content=json.dumps(sarif_doc, indent=2).encode("utf-8"),
+        media_type="application/sarif+json; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="aegis-report-{safe_filename(project.name)}.sarif"'},
+    )
 
 
 @router.get("/projects/{project_id}/report/download")
@@ -379,7 +660,8 @@ def get_report(project_id: int, db: Session = Depends(get_db)):
     chains = get_chains(project_id, db)
     generated = db.query(GeneratedTest).filter(
         GeneratedTest.project_id == project_id, GeneratedTest.file_name != "conftest.py").count()
-    count = lambda sev: sum(1 for f in findings if f["severity"] == sev)  # noqa: E731
+    open_findings = [f for f in findings if (f.get("status") or "open") == "open"]
+    count = lambda sev: sum(1 for f in open_findings if f["severity"] == sev)  # noqa: E731
     return {
         "project": _project_dict(project),
         "launch_score": project.launch_score,

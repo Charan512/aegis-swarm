@@ -3,9 +3,10 @@ import logging
 import re
 from pathlib import Path
 
+from agents.common import is_ignored, load_aegisignore
 from db.database import SessionLocal
 from db.models import Finding
-from gemini_client import GeminiUnavailable, ask_gemini
+from llm_client import LLMUnavailable, ask_llm
 from tools.semgrep_tool import run_semgrep
 
 logger = logging.getLogger("aegis.sast")
@@ -108,7 +109,7 @@ def _parse_reviews(text: str) -> dict[int, dict]:
 def _review_batch(batch: list[dict]) -> dict[int, dict]:
     prompt = _build_prompt(batch)
     for attempt in (1, 2):
-        text = ask_gemini(prompt)
+        text = ask_llm(prompt)
         try:
             return _parse_reviews(text)
         except (ValueError, TypeError, AttributeError):  # JSONDecodeError is a ValueError
@@ -130,6 +131,7 @@ class SastAgent:
             logger.warning("Semgrep failed: %s", exc)
             raw = []
 
+        patterns = load_aegisignore(self.root)
         seen, results = set(), []
         for r in raw:
             key = (r.get("rule_id"), r.get("path"), r.get("line"))
@@ -137,13 +139,16 @@ class SastAgent:
                 continue
             seen.add(key)
             located = _locate(self.root, r.get("path") or "")
+            rel_path = located.relative_to(self.root.resolve()).as_posix() if located else (r.get("path") or "")
+            if is_ignored(rel_path, patterns):
+                continue
             line = r.get("line") or 1
             results.append({
                 "rule_id": r.get("rule_id") or "unknown-rule",
                 "message": r.get("message") or "",
                 "severity": (r.get("severity") or "").upper(),
                 "line": line,
-                "rel_path": located.relative_to(self.root.resolve()).as_posix() if located else (r.get("path") or ""),
+                "rel_path": rel_path,
                 "snippet": _snippet(located, line),
             })
         results.sort(key=lambda r: SEMGREP_RANK.get(r["severity"], 3))
@@ -162,7 +167,7 @@ class SastAgent:
                 try:
                     reviews = _review_batch(batch)
                     failures = 0
-                except GeminiUnavailable as exc:
+                except LLMUnavailable as exc:
                     logger.warning("Gemini unavailable, using Semgrep severities: %s", exc)
                     gemini_ok = False
                 except Exception as exc:  # noqa: BLE001 - network, quota and parse errors degrade gracefully

@@ -1,8 +1,48 @@
+import fnmatch
 import json
 import re
+from pathlib import Path
 
 from db.database import SessionLocal
 from db.models import Finding
+
+
+def load_aegisignore(root: Path) -> list[str]:
+    """Load glob patterns from .aegisignore in the repository root, if present."""
+    ignore_file = root / ".aegisignore"
+    if not ignore_file.is_file():
+        return []
+    try:
+        lines = ignore_file.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return []
+    patterns = []
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        patterns.append(line.lstrip("/"))
+    return patterns
+
+
+def is_ignored(rel_path: str, patterns: list[str]) -> bool:
+    """Return True if a POSIX relative path matches any .aegisignore pattern."""
+    if not patterns or not rel_path:
+        return False
+    norm = rel_path.replace("\\", "/").lstrip("/")
+    name = norm.rsplit("/", 1)[-1]
+    for pat in patterns:
+        if pat.endswith("/"):
+            prefix = pat.rstrip("/")
+            if norm == prefix or norm.startswith(prefix + "/"):
+                return True
+        elif "/" in pat:
+            if fnmatch.fnmatch(norm, pat):
+                return True
+        else:
+            if fnmatch.fnmatch(name, pat) or fnmatch.fnmatch(norm, pat) or norm.startswith(pat + "/"):
+                return True
+    return False
 
 
 def norm_path(path: str) -> str:

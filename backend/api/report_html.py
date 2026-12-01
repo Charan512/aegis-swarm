@@ -219,6 +219,9 @@ def _flags(f: dict) -> set[str]:
         flags.add("authz")
     if f["agent"] == "dependency" and f["severity"] != "info":
         flags.add("dep")
+    if f["agent"] == "secrets" and f["severity"] != "info":
+        flags.add("secret")
+        flags.add("crypto")
     if f["agent"] == "sast":
         rule = _rule(f)
         for name, rx in (("sql", SQL_RE), ("cmd", CMD_RE), ("code", CODE_RE), ("xss", XSS_RE), ("csrf", CSRF_RE),
@@ -490,7 +493,7 @@ AUTO_COVERED = {"A01", "A03", "A07"}
 
 
 def _analyze(project: dict, findings: list[dict], chains: list[dict], tests: list[dict]) -> dict:
-    issues = [f for f in findings if f["severity"] != "info"]
+    issues = [f for f in findings if f["severity"] != "info" and (f.get("status") or "open") == "open"]
     flags = {f["id"]: _flags(f) for f in issues}
 
     def pick(*names: str) -> list[dict]:
@@ -503,14 +506,16 @@ def _analyze(project: dict, findings: list[dict], chains: list[dict], tests: lis
     dep_ok = bool(dep_scans)
     dep_count = re.search(r"(\d+) packages", dep_scans[0]["title"]) if dep_scans else None
     dep_packages = int(dep_count.group(1)) if dep_count else 0
+    secrets_scans = [f for f in findings if f["agent"] == "secrets" and (f.get("title") or "").startswith("Secrets scanned")]
+    secrets_ok = bool(secrets_scans)
     owasp_ids = {
-        "A01": pick("auth", "authz", "spec_access", "csrf"), "A02": pick("crypto", "spec_crypto"), "A03": pick("sql", "cmd", "code", "xss"),
+        "A01": pick("auth", "authz", "spec_access", "csrf"), "A02": pick("crypto", "secret", "spec_crypto"), "A03": pick("sql", "cmd", "code", "xss"),
         "A05": pick("config"), "A06": pick("dep"), "A07": pick("auth", "spec_authn"), "A08": pick("deser"), "A10": pick("ssrf"),
     }
     owasp = []
     for code, name in OWASP_LIST:
         items = list({f["id"]: f for f in owasp_ids.get(code, [])}.values())
-        scanned = code in AUTO_COVERED or (code == "A06" and dep_ok)
+        scanned = code in AUTO_COVERED or (code == "A06" and dep_ok) or (code == "A02" and secrets_ok)
         status = "vuln" if items else ("pass" if scanned else "nottested")
         owasp.append({"code": code, "name": name, "status": status, "count": len(items), "severity": _top_severity(items)})
 
@@ -861,7 +866,8 @@ def _appendix(ctx: dict) -> str:
             word = auth.group(1) if auth else "unknown"
             badge = {"yes": '<span class="badge st-pass">Protected</span>', "no": '<span class="badge st-fail">Unprotected</span>'}.get(
                 word, '<span class="badge st-na">Unknown</span>')
-            out.append(f'<tr><td class="mono">{e(re.sub(r"^Route:\s*", "", r["title"]))}</td><td>{badge}</td><td class="mono">{e(_where_text(r)) or "&ndash;"}</td></tr>')
+            route_name = re.sub(r"^Route:\s*", "", r["title"])
+            out.append(f'<tr><td class="mono">{e(route_name)}</td><td>{badge}</td><td class="mono">{e(_where_text(r)) or "&ndash;"}</td></tr>')
         out.append("</table>")
     return "".join(out)
 

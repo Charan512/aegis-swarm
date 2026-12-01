@@ -8,7 +8,7 @@ from agents.recon_agent import CODE_EXTS, SKIP_DIRS
 from agents.sast_agent import _locate
 from db.database import SessionLocal
 from db.models import Finding
-from gemini_client import ask_gemini
+from llm_client import ask_llm
 
 logger = logging.getLogger("aegis.spec")
 
@@ -460,11 +460,11 @@ class SpecAgent:
         result["spec_files"] = len(docs)
         routes = self._load_routes()
         try:
-            reqs = _validate_requirements(_parse_json_list(ask_gemini(_extract_prompt(_spec_text(docs))), "requirements"))
+            reqs = _validate_requirements(_parse_json_list(ask_llm(_extract_prompt(_spec_text(docs))), "requirements"))
             items, counts, dropped = [], {"satisfied": 0, "violated": 0, "not_implemented": 0, "cannot_determine": 0}, 0
             if reqs:
                 pack = _build_pack(reqs, routes, _load_code(self.root))
-                entries = _parse_json_list(ask_gemini(_verify_prompt(reqs, pack)), "results")
+                entries = _parse_json_list(ask_llm(_verify_prompt(reqs, pack)), "results")
                 items, counts, dropped = _judge(reqs, entries, routes, self.root)
             result.update(counts, requirements_extracted=len(reqs), dropped_unverified=dropped, gemini_used=True)
         except Exception as exc:  # noqa: BLE001 - quota, network and parse errors all degrade to the rules

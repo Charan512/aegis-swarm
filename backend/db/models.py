@@ -11,6 +11,9 @@ class Project(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     name = Column(String, nullable=False)
     status = Column(String, default="pending")  # pending / scanning / complete / failed
+    current_stage = Column(String, nullable=True)
+    progress_message = Column(String, nullable=True)
+    source_url = Column(String, nullable=True)
     repo_path = Column(String, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     launch_score = Column(Integer, nullable=True)
@@ -27,6 +30,7 @@ class Finding(Base):
     description = Column(Text, nullable=True)
     file_path = Column(String, nullable=True)
     line_number = Column(Integer, nullable=True)
+    status = Column(String, default="open")  # open / false_positive / accepted_risk / resolved
     created_at = Column(DateTime, default=datetime.utcnow)
     # AI-suggested fix (remediation agent); all null when there is none
     fix_before = Column(Text, nullable=True)

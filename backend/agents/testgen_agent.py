@@ -13,7 +13,7 @@ from agents.recon_agent import SKIP_DIRS
 from agents.sast_agent import _locate, _snippet
 from db.database import SessionLocal
 from db.models import Finding, GeneratedTest
-from gemini_client import ask_gemini
+from llm_client import ask_llm
 
 logger = logging.getLogger("aegis.testgen")
 
@@ -475,7 +475,7 @@ class TestGenAgent:
         if not cands:
             return [], 0, False  # nothing to ask, so no Gemini call
 
-        entries = parse_json_list(ask_gemini(_build_prompt(_build_pack(cands, routes, apps, self.root))), "tests")
+        entries = parse_json_list(ask_llm(_build_prompt(_build_pack(cands, routes, apps, self.root))), "tests")
         app_of = {c["finding"]["id"]: c["app"] for c in cands}
         accepted, rejected = [], 0
         for e in entries:

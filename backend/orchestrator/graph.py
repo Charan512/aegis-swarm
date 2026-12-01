@@ -8,10 +8,12 @@ from agents.dependency_agent import DependencyAgent
 from agents.recon_agent import ReconAgent
 from agents.remediation_agent import RemediationAgent
 from agents.sast_agent import SastAgent
+from agents.secrets_agent import SecretsAgent
 from agents.spec_agent import SpecAgent
 from agents.testgen_agent import TestGenAgent
 from db.database import SessionLocal
 from db.models import Finding, Project
+from queue_client import publish_progress
 
 logger = logging.getLogger("aegis.graph")
 
@@ -25,6 +27,7 @@ class AegisState(TypedDict):
     repo_path: str
     findings: list
     dep_result: dict
+    secrets_result: dict
     recon_result: dict
     sast_result: dict
     spec_result: dict
@@ -35,6 +38,17 @@ class AegisState(TypedDict):
     status: str
 
 
+def _set_stage(project_id: int, stage: str, status: str = "scanning", message: str | None = None) -> None:
+    with SessionLocal() as db:
+        project = db.get(Project, project_id)
+        if project is not None:
+            project.status = status
+            project.current_stage = stage
+            project.progress_message = message
+            db.commit()
+    publish_progress(project_id, stage=stage, status=status, message=message)
+
+
 def _load_findings(project_id: int) -> list:
     with SessionLocal() as db:
         rows = db.query(Finding).filter(Finding.project_id == project_id).all()
@@ -42,6 +56,7 @@ def _load_findings(project_id: int) -> list:
 
 
 def dependency_node(state: AegisState) -> dict:
+    _set_stage(state["project_id"], "dependency", message="Scanning dependencies against OSV")
     try:
         result = DependencyAgent(state["project_id"], state["repo_path"]).run()
     except Exception as exc:  # noqa: BLE001 - a dependency-scan failure must never fail the whole scan
@@ -50,7 +65,18 @@ def dependency_node(state: AegisState) -> dict:
     return {"dep_result": result, "findings": _load_findings(state["project_id"])}
 
 
+def secrets_node(state: AegisState) -> dict:
+    _set_stage(state["project_id"], "secrets", message="Scanning repository for hardcoded secrets")
+    try:
+        result = SecretsAgent(state["project_id"], state["repo_path"]).run()
+    except Exception as exc:  # noqa: BLE001 - a secrets-scan failure must never fail the whole scan
+        logger.exception("Secrets agent failed")
+        return {"secrets_result": {"error": str(exc)}}
+    return {"secrets_result": result, "findings": _load_findings(state["project_id"])}
+
+
 def recon_node(state: AegisState) -> dict:
+    _set_stage(state["project_id"], "recon", message="Mapping routes and authentication")
     try:
         result = ReconAgent(state["project_id"], state["repo_path"]).run()
     except Exception as exc:  # noqa: BLE001
@@ -63,6 +89,7 @@ def recon_node(state: AegisState) -> dict:
 def sast_node(state: AegisState) -> dict:
     if state["errors"]:
         return {}
+    _set_stage(state["project_id"], "sast", message="Running static analysis and AI triage")
     try:
         result = SastAgent(state["project_id"], state["repo_path"]).run()
     except Exception as exc:  # noqa: BLE001 - a SAST failure must never fail the whole scan
@@ -74,6 +101,7 @@ def sast_node(state: AegisState) -> dict:
 def spec_node(state: AegisState) -> dict:
     if state["errors"]:
         return {}
+    _set_stage(state["project_id"], "spec", message="Checking code against documentation")
     try:
         result = SpecAgent(state["project_id"], state["repo_path"]).run()
     except Exception as exc:  # noqa: BLE001 - a spec failure must never fail the whole scan
@@ -85,6 +113,7 @@ def spec_node(state: AegisState) -> dict:
 def chain_node(state: AegisState) -> dict:
     if state["errors"]:
         return {}
+    _set_stage(state["project_id"], "chain", message="Analysing exploit chains")
     try:
         result = ChainAgent(state["project_id"], state["repo_path"]).run()
     except Exception as exc:  # noqa: BLE001 - a chain failure must never fail the whole scan
@@ -96,6 +125,7 @@ def chain_node(state: AegisState) -> dict:
 def testgen_node(state: AegisState) -> dict:
     if state["errors"]:
         return {}
+    _set_stage(state["project_id"], "testgen", message="Generating security regression tests")
     try:
         result = TestGenAgent(state["project_id"], state["repo_path"]).run()
     except Exception as exc:  # noqa: BLE001 - test generation must never fail the whole scan
@@ -107,12 +137,14 @@ def testgen_node(state: AegisState) -> dict:
 def remediation_node(state: AegisState) -> dict:
     if state["errors"]:
         return {}
+    _set_stage(state["project_id"], "remediation", message="Generating code fix suggestions")
     try:
         result = RemediationAgent(state["project_id"], state["repo_path"]).run()
     except Exception as exc:  # noqa: BLE001 - fix suggestions are optional; a failure must never fail the scan
         logger.exception("Remediation agent failed")
-        return {"remediation_result": {"error": str(exc)}}
-    return {"remediation_result": result}
+        result = {"error": str(exc)}
+    _set_stage(state["project_id"], "complete", status="complete", message="Scan complete")
+    return {"remediation_result": result, "status": "complete"}
 
 
 def compute_score(findings: list) -> int:
@@ -126,6 +158,8 @@ def compute_score(findings: list) -> int:
     """
     worst: dict = {}
     for f in findings:
+        if getattr(f, "status", "open") not in (None, "open"):
+            continue
         if f.severity not in SCORE_PENALTIES:
             continue
         key = (f.file_path, f.line_number) if f.file_path and f.line_number else ("finding", f.id)
@@ -143,26 +177,32 @@ def compute_score(findings: list) -> int:
 def score_node(state: AegisState) -> dict:
     with SessionLocal() as db:
         project = db.get(Project, state["project_id"])
+        if project is None:
+            return {"status": "failed"}
         if state["errors"]:
             project.status = "failed"
+            project.current_stage = "failed"
+            project.progress_message = "; ".join(state["errors"])[:300]
             db.commit()
+            publish_progress(state["project_id"], stage="failed", status="failed", message=project.progress_message)
             return {"status": "failed"}
 
+        _set_stage(state["project_id"], "score", message="Computing launch readiness score")
         findings = (
-            db.query(Finding.id, Finding.agent, Finding.severity, Finding.file_path, Finding.line_number)
+            db.query(Finding.id, Finding.agent, Finding.severity, Finding.file_path, Finding.line_number, Finding.status)
             .filter(Finding.project_id == state["project_id"], Finding.severity != "info")
             .all()
         )
         score = compute_score(findings)
         project.launch_score = score
-        project.status = "complete"
         db.commit()
-    return {"status": "complete"}
+    return {"status": "scanning"}
 
 
 def build_graph():
     graph = StateGraph(AegisState)
     graph.add_node("dependency_node", dependency_node)
+    graph.add_node("secrets_node", secrets_node)
     graph.add_node("recon_node", recon_node)
     graph.add_node("sast_node", sast_node)
     graph.add_node("spec_node", spec_node)
@@ -171,7 +211,8 @@ def build_graph():
     graph.add_node("score_node", score_node)
     graph.add_node("remediation_node", remediation_node)
     graph.add_edge(START, "dependency_node")  # first, so its findings are there for the chain agent
-    graph.add_edge("dependency_node", "recon_node")
+    graph.add_edge("dependency_node", "secrets_node")
+    graph.add_edge("secrets_node", "recon_node")
     graph.add_edge("recon_node", "sast_node")
     graph.add_edge("sast_node", "spec_node")
     graph.add_edge("spec_node", "chain_node")
@@ -191,6 +232,7 @@ def run_scan(project_id: int, repo_path: str) -> dict:
         "repo_path": repo_path,
         "findings": [],
         "dep_result": {},
+        "secrets_result": {},
         "recon_result": {},
         "sast_result": {},
         "spec_result": {},

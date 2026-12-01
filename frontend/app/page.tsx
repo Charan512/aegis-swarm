@@ -15,6 +15,7 @@ type Finding = {
   description: string | null;
   file_path: string | null;
   line_number: number | null;
+  status?: string;
   fix_before?: string | null;
   fix_after?: string | null;
   fix_explanation?: string | null;
@@ -40,12 +41,14 @@ type ProjectSummary = {
   id: number;
   name: string;
   status: string;
+  current_stage?: string | null;
+  source_url?: string | null;
   launch_score: number | null;
   created_at: string | null;
 };
 
 type Report = {
-  project: { id: number; name: string; status: string; created_at: string | null };
+  project: { id: number; name: string; status: string; current_stage?: string | null; source_url?: string | null; created_at: string | null };
   launch_score: number | null;
   findings: Finding[];
   attack_chains: Chain[];
@@ -67,11 +70,24 @@ const SEVERITY_STYLE: Record<Severity, { label: string; badge: string; dot: stri
 
 const AGENT_STYLE: Record<string, string> = {
   dependency: "bg-amber-50 text-amber-700 ring-amber-600/20",
+  secrets: "bg-red-50 text-red-700 ring-red-600/20",
   recon: "bg-sky-50 text-sky-700 ring-sky-600/20",
   sast: "bg-violet-50 text-violet-700 ring-violet-600/20",
   spec: "bg-teal-50 text-teal-700 ring-teal-600/20",
   chain: "bg-rose-50 text-rose-700 ring-rose-600/20",
 };
+
+const SCAN_STAGES = [
+  { key: "dependency", label: "Dependencies" },
+  { key: "secrets", label: "Secrets" },
+  { key: "recon", label: "Recon" },
+  { key: "sast", label: "SAST review" },
+  { key: "spec", label: "Spec check" },
+  { key: "chain", label: "Attack chains" },
+  { key: "testgen", label: "Test generation" },
+  { key: "score", label: "Scoring" },
+  { key: "remediation", label: "Remediation" },
+] as const;
 
 const KIND_STYLE: Record<string, string> = {
   auth: "bg-rose-50 text-rose-700 ring-rose-600/20",
@@ -161,6 +177,9 @@ const ICON = {
   clock: "M12 6v6h4.5m4.5 0a9 9 0 11-18 0 9 9 0 0118 0z",
   plus: "M12 4.5v15m7.5-7.5h-15",
   check: "M4.5 12.75l6 6 9-13.5",
+  trash: "M14.74 9l-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 01-2.244 2.077H8.084a2.25 2.25 0 01-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 00-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 013.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 00-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 00-7.5 0",
+  refresh: "M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0l3.181 3.183a8.25 8.25 0 0013.803-3.7M4.031 9.865a8.25 8.25 0 0113.803-3.7l3.181 3.182m0-4.991v4.99",
+  copy: "M15.75 17.25v3.375c0 .621-.504 1.125-1.125 1.125h-9.75a1.125 1.125 0 01-1.125-1.125V7.875c0-.621.504-1.125 1.125-1.125H6.75a9.06 9.06 0 011.5.124m7.5 10.376h3.375c.621 0 1.125-.504 1.125-1.125V11.25c0-4.46-3.243-8.161-7.5-8.876a9.06 9.06 0 00-1.5-.124H9.375c-.621 0-1.125.504-1.125 1.125v3.5m7.5 10.375H9.375a1.125 1.125 0 01-1.125-1.125v-9.25m12 6.625v-1.875a3.375 3.375 0 00-3.375-3.375h-1.5a1.125 1.125 0 01-1.125-1.125v-1.5a3.375 3.375 0 00-3.375-3.375H9.75",
 };
 
 function Spinner({ className = "h-4 w-4" }: { className?: string }) {
@@ -304,11 +323,37 @@ const EFFORT_STYLE: Record<string, string> = {
   high: "bg-red-50 text-red-700 ring-red-600/20",
 };
 
-function FindingRow({ f }: { f: Finding }) {
+const FINDING_STATUS_LABEL: Record<string, string> = {
+  open: "Open",
+  false_positive: "False positive",
+  accepted_risk: "Accepted risk",
+  resolved: "Resolved",
+};
+
+function FindingRow({
+  f,
+  onStatusChange,
+  updating,
+}: {
+  f: Finding;
+  onStatusChange: (findingId: number, nextStatus: string) => void;
+  updating?: boolean;
+}) {
   const [showFix, setShowFix] = useState(false);
+  const [copied, setCopied] = useState(false);
   const hasFix = Boolean(f.fix_before && f.fix_after);
+  const status = f.status || "open";
+  const dismissed = status !== "open";
+
+  function copyFix() {
+    if (!f.fix_after) return;
+    navigator.clipboard?.writeText(f.fix_after);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1500);
+  }
+
   return (
-    <li id={`finding-${f.id}`}>
+    <li id={`finding-${f.id}`} className={dismissed ? "bg-slate-50/50 opacity-65" : undefined}>
       <details className="group">
         <summary className="flex cursor-pointer list-none items-start gap-3 px-5 py-3 hover:bg-slate-50 [&::-webkit-details-marker]:hidden">
           <Icon
@@ -318,7 +363,7 @@ function FindingRow({ f }: { f: Finding }) {
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
               <SeverityBadge severity={f.severity} />
-              <span className="font-medium text-slate-900">{f.title}</span>
+              <span className={`font-medium text-slate-900 ${dismissed ? "line-through" : ""}`}>{f.title}</span>
             </div>
             <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-slate-500">
               <span className={`${PILL} ${AGENT_STYLE[f.agent] ?? "bg-slate-100 text-slate-600 ring-slate-500/20"}`}>{f.agent}</span>
@@ -331,6 +376,23 @@ function FindingRow({ f }: { f: Finding }) {
               <span className="text-slate-400">#{f.id}</span>
             </div>
           </div>
+          {f.severity !== "info" && (
+            <div onClick={(e) => e.preventDefault()} className="shrink-0">
+              <select
+                aria-label={`Triage status for finding #${f.id}`}
+                value={status}
+                disabled={updating}
+                onChange={(e) => onStatusChange(f.id, e.target.value)}
+                className="rounded-md border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-700 shadow-sm focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500 disabled:opacity-50"
+              >
+                {Object.entries(FINDING_STATUS_LABEL).map(([val, label]) => (
+                  <option key={val} value={val}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
         </summary>
         <div className="border-t border-slate-100 bg-slate-50 px-5 py-3 pl-12 text-sm leading-relaxed text-slate-600">
           {f.description || "No description provided."}
@@ -357,6 +419,14 @@ function FindingRow({ f }: { f: Finding }) {
                   </span>
                 )}
                 <span className="text-xs text-slate-400">AI-generated, review before applying</span>
+                <button
+                  type="button"
+                  onClick={copyFix}
+                  className="ml-auto inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  <Icon path={copied ? ICON.check : ICON.copy} className="h-3.5 w-3.5" />
+                  {copied ? "Copied" : "Copy fix"}
+                </button>
               </div>
               <div>
                 <div className="mb-1 text-xs font-semibold uppercase tracking-wide text-red-600">Before (vulnerable)</div>
@@ -395,10 +465,16 @@ export default function Home() {
   const [githubError, setGithubError] = useState<string | null>(null);
   const autoName = useRef("");
   const [scanLabel, setScanLabel] = useState("");
+  const [scanStage, setScanStage] = useState<string>("queued");
+  const [scanMessage, setScanMessage] = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
   const [elapsed, setElapsed] = useState(0);
   const [loadingReport, setLoadingReport] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [findingSearch, setFindingSearch] = useState("");
+  const [agentFilter, setAgentFilter] = useState("all");
+  const [statusFilter, setStatusFilter] = useState("all");
+  const [updatingFindingId, setUpdatingFindingId] = useState<number | null>(null);
   const loadSeq = useRef(0);
 
   const refreshProjects = useCallback(async () => {
@@ -424,6 +500,25 @@ export default function Home() {
       const nextReport: Report = await reportRes.json();
       const nextTests: GeneratedTest[] = testsRes.ok ? await testsRes.json() : [];
       if (seq !== loadSeq.current) return;
+      if (nextReport.project.status === "scanning" || nextReport.project.status === "pending") {
+        setScanLabel(nextReport.project.name);
+        setScanStage(nextReport.project.current_stage ?? "queued");
+        setScanMessage(null);
+        setElapsed(0);
+        setScanning(true);
+        const finalStatus = await waitForScanCompletion(id);
+        if (seq !== loadSeq.current) return;
+        const [doneReportRes, doneTestsRes] = await Promise.all([
+          fetch(`${API}/projects/${id}/report`),
+          fetch(`${API}/projects/${id}/tests`),
+        ]);
+        if (doneReportRes.ok) setReport(await doneReportRes.json());
+        if (doneTestsRes.ok) setTests(await doneTestsRes.json());
+        setScanning(false);
+        refreshProjects();
+        if (finalStatus === "failed") setError("The scan did not complete. Check the backend log for details.");
+        return;
+      }
       setReport(nextReport);
       setTests(nextTests);
     } catch (e) {
@@ -477,6 +572,58 @@ export default function Home() {
     autoName.current = repo;
   }
 
+  function waitForScanCompletion(projectId: number): Promise<string> {
+    return new Promise((resolve) => {
+      let settled = false;
+      let es: EventSource | null = null;
+      let pollTimer: ReturnType<typeof setInterval> | null = null;
+
+      const finish = (finalStatus: string) => {
+        if (settled) return;
+        settled = true;
+        es?.close();
+        if (pollTimer) clearInterval(pollTimer);
+        resolve(finalStatus);
+      };
+
+      const startPolling = () => {
+        if (pollTimer || settled) return;
+        pollTimer = setInterval(async () => {
+          try {
+            const res = await fetch(`${API}/projects/${projectId}`);
+            if (!res.ok) return;
+            const p = await res.json();
+            if (p.current_stage) setScanStage(p.current_stage);
+            if (p.progress_message) setScanMessage(p.progress_message);
+            if (p.status === "complete" || p.status === "failed") finish(p.status);
+          } catch {
+            /* ignore transient poll error */
+          }
+        }, 2000);
+      };
+
+      try {
+        es = new EventSource(`${API}/projects/${projectId}/events`);
+        es.onmessage = (ev) => {
+          try {
+            const data = JSON.parse(ev.data);
+            if (data.stage) setScanStage(data.stage);
+            if (data.message !== undefined) setScanMessage(data.message);
+            if (data.status === "complete" || data.status === "failed") finish(data.status);
+          } catch {
+            /* ignore malformed heartbeat */
+          }
+        };
+        es.onerror = () => {
+          es?.close();
+          startPolling();
+        };
+      } catch {
+        startPolling();
+      }
+    });
+  }
+
   async function scanGithub() {
     if (scanning) return;
     const repo = repoFromUrl(githubUrl);
@@ -487,6 +634,8 @@ export default function Home() {
     const scanName = githubName.trim() || repo;
     loadSeq.current++;
     setScanLabel(scanName);
+    setScanStage("queued");
+    setScanMessage("Downloading repository...");
     setScanning(true);
     setElapsed(0);
     setError(null);
@@ -502,11 +651,12 @@ export default function Home() {
       });
       if (!res.ok) throw new Error((await res.json().catch(() => null))?.detail ?? `Scan failed (${res.status})`);
       const data: { project_id: number; status: string } = await res.json();
+      const finalStatus = await waitForScanCompletion(data.project_id);
       await Promise.all([refreshProjects(), loadReport(data.project_id)]);
       setGithubUrl("");
       setGithubName("");
       autoName.current = "";
-      if (data.status === "failed") setError("The scan did not complete. Check the backend log for details.");
+      if (finalStatus === "failed") setError("The scan did not complete. Check the backend log for details.");
     } catch (e) {
       setError(errorMessage(e, "Scan failed"));
     } finally {
@@ -535,6 +685,8 @@ export default function Home() {
     const scanName = name.trim() || file.name.replace(/\.zip$/i, "");
     loadSeq.current++;
     setScanLabel(scanName);
+    setScanStage("queued");
+    setScanMessage("Uploading and extracting archive...");
     setScanning(true);
     setElapsed(0);
     setError(null);
@@ -548,10 +700,11 @@ export default function Home() {
       const res = await fetch(`${API}/projects`, { method: "POST", body });
       if (!res.ok) throw new Error((await res.json().catch(() => null))?.detail ?? `Scan failed (${res.status})`);
       const data: { project_id: number; status: string } = await res.json();
+      const finalStatus = await waitForScanCompletion(data.project_id);
       await Promise.all([refreshProjects(), loadReport(data.project_id)]);
       setFile(null);
       setName("");
-      if (data.status === "failed") setError("The scan did not complete. Check the backend log for details.");
+      if (finalStatus === "failed") setError("The scan did not complete. Check the backend log for details.");
     } catch (e) {
       setError(errorMessage(e, "Scan failed"));
     } finally {
@@ -559,14 +712,96 @@ export default function Home() {
     }
   }
 
+  async function deleteProject(id: number) {
+    try {
+      const res = await fetch(`${API}/projects/${id}`, { method: "DELETE" });
+      if (!res.ok) throw new Error(`Could not delete scan (${res.status})`);
+      setProjects((prev) => prev.filter((p) => p.id !== id));
+      if (activeId === id) {
+        setActiveId(null);
+        setReport(null);
+        setTests([]);
+      }
+    } catch (e) {
+      setError(errorMessage(e, "Could not delete scan"));
+    }
+  }
+
+  async function rescanProject(id: number, label: string) {
+    if (scanning) return;
+    loadSeq.current++;
+    setScanLabel(label);
+    setScanStage("queued");
+    setScanMessage("Starting re-scan...");
+    setScanning(true);
+    setElapsed(0);
+    setError(null);
+    setReport(null);
+    setTests([]);
+    try {
+      const res = await fetch(`${API}/projects/${id}/rescan`, { method: "POST" });
+      if (!res.ok) throw new Error((await res.json().catch(() => null))?.detail ?? `Re-scan failed (${res.status})`);
+      const finalStatus = await waitForScanCompletion(id);
+      await Promise.all([refreshProjects(), loadReport(id)]);
+      if (finalStatus === "failed") setError("The scan did not complete. Check the backend log for details.");
+    } catch (e) {
+      setError(errorMessage(e, "Re-scan failed"));
+    } finally {
+      setScanning(false);
+    }
+  }
+
+  async function updateFindingStatus(findingId: number, nextStatus: string) {
+    if (!report) return;
+    setUpdatingFindingId(findingId);
+    try {
+      const res = await fetch(`${API}/projects/${report.project.id}/findings/${findingId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: nextStatus }),
+      });
+      if (!res.ok) throw new Error(`Could not update finding (${res.status})`);
+      const data: { finding: Finding; launch_score: number } = await res.json();
+      setReport((prev) =>
+        prev
+          ? {
+              ...prev,
+              launch_score: data.launch_score,
+              findings: prev.findings.map((f) => (f.id === findingId ? data.finding : f)),
+            }
+          : prev,
+      );
+      setProjects((prev) =>
+        prev.map((p) => (p.id === report.project.id ? { ...p, launch_score: data.launch_score } : p)),
+      );
+    } catch (e) {
+      setError(errorMessage(e, "Could not update finding status"));
+    } finally {
+      setUpdatingFindingId(null);
+    }
+  }
+
   const findings = report?.findings ?? [];
-  const issues = findings.filter((f) => f.severity !== "info");
-  const specFindings = findings.filter((f) => f.agent === "spec" && f.severity !== "info");
+  const issues = findings.filter((f) => f.severity !== "info" && (f.status || "open") === "open");
+  const hasPatches = findings.some((f) => (f.status || "open") === "open" && f.fix_before && f.fix_after);
+  const filteredFindings = findings.filter((f) => {
+    if (agentFilter !== "all" && f.agent !== agentFilter) return false;
+    const st = f.status || "open";
+    if (statusFilter === "open" && st !== "open") return false;
+    if (statusFilter === "dismissed" && st === "open") return false;
+    if (findingSearch.trim()) {
+      const q = findingSearch.trim().toLowerCase();
+      const hay = `${f.title} ${f.file_path ?? ""} ${f.description ?? ""}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+  const specFindings = findings.filter((f) => f.agent === "spec" && f.severity !== "info" && (f.status || "open") === "open");
   const specNotes = findings.filter((f) => f.agent === "spec" && f.severity === "info");
   const chains = report?.attack_chains ?? [];
   const findingsById = new Map(findings.map((f) => [f.id, f]));
   const tone = scoreTone(report?.launch_score ?? null);
-  const countBy = (sev: Severity) => findings.filter((f) => f.severity === sev).length;
+  const countBy = (sev: Severity) => findings.filter((f) => f.severity === sev && (f.status || "open") === "open").length;
 
   return (
     <div className="min-h-screen bg-slate-50 font-[family-name:var(--font-geist-sans)] text-slate-900">
@@ -581,7 +816,7 @@ export default function Home() {
             <p className="text-sm text-slate-400">AI-powered security testing for startups</p>
           </div>
           <div className="ml-auto hidden items-center gap-2 md:flex">
-            {["Deps", "Recon", "SAST", "Spec", "Chains", "Tests"].map((agent) => (
+            {["Deps", "Secrets", "Recon", "SAST", "Spec", "Chains", "Tests"].map((agent) => (
               <span key={agent} className="rounded-full bg-slate-800 px-3 py-1 text-xs font-medium text-slate-300 ring-1 ring-inset ring-slate-700">
                 {agent}
               </span>
@@ -613,12 +848,12 @@ export default function Home() {
                 {projects.map((p) => {
                   const done = p.status === "complete" && p.launch_score !== null;
                   return (
-                    <li key={p.id}>
+                    <li key={p.id} className="group/item flex items-center">
                       <button
                         type="button"
                         onClick={() => loadReport(p.id)}
                         aria-current={p.id === activeId ? "true" : undefined}
-                        className={`flex w-full items-center gap-3 px-4 py-3 text-left transition hover:bg-slate-50 focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-indigo-600 ${
+                        className={`flex min-w-0 flex-1 items-center gap-3 px-4 py-3 text-left transition hover:bg-slate-50 focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-indigo-600 ${
                           p.id === activeId ? "bg-indigo-50 hover:bg-indigo-50" : ""
                         }`}
                       >
@@ -631,6 +866,15 @@ export default function Home() {
                         ) : (
                           <span className={`${PILL} ${statusChip(p.status)}`}>{p.status}</span>
                         )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => deleteProject(p.id)}
+                        title={`Delete ${p.name}`}
+                        aria-label={`Delete ${p.name}`}
+                        className="mr-2 rounded-md p-1.5 text-slate-400 opacity-0 transition hover:bg-red-50 hover:text-red-600 focus-visible:opacity-100 group-hover/item:opacity-100"
+                      >
+                        <Icon path={ICON.trash} className="h-4 w-4" />
                       </button>
                     </li>
                   );
@@ -821,24 +1065,44 @@ export default function Home() {
                 <div>
                   <div className="text-sm font-semibold text-slate-900">Scanning {scanLabel}</div>
                   <div className="text-xs text-slate-500">
-                    {elapsed}s elapsed · agents run one after another; a scan usually takes 15 to 90 seconds
+                    {elapsed}s elapsed{scanMessage ? ` · ${scanMessage}` : " · streaming live progress"}
                   </div>
                 </div>
               </div>
-              <div className="mt-4 h-1.5 overflow-hidden rounded-full bg-slate-100">
-                <div className="h-full w-full animate-pulse rounded-full bg-indigo-500" />
-              </div>
-              <div className="mt-4 flex flex-wrap gap-2">
-                {["Dependency scan", "Recon", "SAST review", "Spec check", "Attack chains", "Test generation"].map((step, i) => (
-                  <span
-                    key={step}
-                    style={{ animationDelay: `${i * 300}ms` }}
-                    className="animate-pulse rounded-full bg-indigo-50 px-3 py-1 text-xs font-medium text-indigo-700 ring-1 ring-inset ring-indigo-600/20"
-                  >
-                    {step}
-                  </span>
-                ))}
-              </div>
+              {(() => {
+                const activeIdx = SCAN_STAGES.findIndex((s) => s.key === scanStage);
+                const pct = activeIdx >= 0 ? Math.round(((activeIdx + 1) / SCAN_STAGES.length) * 100) : 8;
+                return (
+                  <>
+                    <div className="mt-4 h-1.5 overflow-hidden rounded-full bg-slate-100">
+                      <div
+                        className="h-full rounded-full bg-indigo-500 transition-all duration-500"
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+                    <div className="mt-4 flex flex-wrap gap-2">
+                      {SCAN_STAGES.map((stage, i) => {
+                        const isDone = activeIdx > i || scanStage === "complete";
+                        const isActive = activeIdx === i;
+                        return (
+                          <span
+                            key={stage.key}
+                            className={`rounded-full px-3 py-1 text-xs font-medium ring-1 ring-inset transition ${
+                              isDone
+                                ? "bg-green-50 text-green-700 ring-green-600/20"
+                                : isActive
+                                  ? "animate-pulse bg-indigo-600 text-white ring-indigo-600"
+                                  : "bg-slate-50 text-slate-500 ring-slate-200"
+                            }`}
+                          >
+                            {isDone ? `✓ ${stage.label}` : stage.label}
+                          </span>
+                        );
+                      })}
+                    </div>
+                  </>
+                );
+              })()}
             </section>
           )}
 
@@ -903,6 +1167,31 @@ export default function Home() {
                     <Icon path={ICON.download} className="h-4 w-4" />
                     Download Report
                   </a>
+                  <a
+                    href={`${API}/projects/${report.project.id}/report/sarif`}
+                    className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-5 py-2.5 text-sm font-semibold text-slate-800 shadow-sm transition hover:bg-slate-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+                  >
+                    <Icon path={ICON.download} className="h-4 w-4" />
+                    Download SARIF
+                  </a>
+                  {hasPatches && (
+                    <a
+                      href={`${API}/projects/${report.project.id}/patches/download`}
+                      className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-5 py-2.5 text-sm font-semibold text-slate-800 shadow-sm transition hover:bg-slate-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+                    >
+                      <Icon path={ICON.download} className="h-4 w-4" />
+                      Download Patches (.diff)
+                    </a>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => rescanProject(report.project.id, report.project.name)}
+                    disabled={scanning}
+                    className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-800 shadow-sm transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <Icon path={ICON.refresh} className="h-4 w-4" />
+                    Re-scan
+                  </button>
                   {tests.length > 0 ? (
                     <a
                       href={`${API}/projects/${report.project.id}/tests/download`}
@@ -957,13 +1246,56 @@ export default function Home() {
               </div>
 
               {/* findings */}
-              <Section title="Findings" count={issues.length} icon={ICON.warning}>
+              <Section
+                title="Findings"
+                count={issues.length}
+                icon={ICON.warning}
+                action={
+                  findings.length > 0 ? (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="search"
+                        value={findingSearch}
+                        onChange={(e) => setFindingSearch(e.target.value)}
+                        placeholder="Filter by title or file..."
+                        aria-label="Filter findings"
+                        className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs text-slate-800 placeholder:text-slate-400 focus:border-indigo-500 focus:bg-white focus:outline-none"
+                      />
+                      <select
+                        aria-label="Filter by agent"
+                        value={agentFilter}
+                        onChange={(e) => setAgentFilter(e.target.value)}
+                        className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700"
+                      >
+                        <option value="all">All agents</option>
+                        {["dependency", "secrets", "recon", "sast", "spec"].map((a) => (
+                          <option key={a} value={a}>
+                            {a}
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        aria-label="Filter by triage status"
+                        value={statusFilter}
+                        onChange={(e) => setStatusFilter(e.target.value)}
+                        className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700"
+                      >
+                        <option value="all">All statuses</option>
+                        <option value="open">Open only</option>
+                        <option value="dismissed">Dismissed / resolved</option>
+                      </select>
+                    </div>
+                  ) : undefined
+                }
+              >
                 {findings.length === 0 ? (
                   <EmptyState>No findings. Nothing to report for this project.</EmptyState>
+                ) : filteredFindings.length === 0 ? (
+                  <EmptyState>No findings match your current filters.</EmptyState>
                 ) : (
                   <div className="divide-y divide-slate-100">
                     {SEVERITIES.map((sev) => {
-                      const group = findings.filter((f) => f.severity === sev);
+                      const group = filteredFindings.filter((f) => f.severity === sev);
                       if (group.length === 0) return null;
                       return (
                         <details key={sev} open={sev !== "info"} className="group/sev">
@@ -977,7 +1309,12 @@ export default function Home() {
                           </summary>
                           <ul className="divide-y divide-slate-100 border-t border-slate-100">
                             {group.map((f) => (
-                              <FindingRow key={f.id} f={f} />
+                              <FindingRow
+                                key={f.id}
+                                f={f}
+                                onStatusChange={updateFindingStatus}
+                                updating={updatingFindingId === f.id}
+                              />
                             ))}
                           </ul>
                         </details>

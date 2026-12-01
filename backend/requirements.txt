@@ -2,11 +2,13 @@ fastapi
 uvicorn
 sqlalchemy
 python-dotenv
-google-generativeai
+litellm
 langgraph
 langchain-core
 semgrep
 python-multipart
 aiofiles
 watchfiles
-groq
+psycopg[binary]
+redis
+pytest

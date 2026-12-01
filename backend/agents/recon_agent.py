@@ -5,9 +5,10 @@ import re
 from collections import Counter
 from pathlib import Path
 
+from agents.common import is_ignored, load_aegisignore
 from db.database import SessionLocal
 from db.models import Finding
-from gemini_client import GeminiUnavailable, ask_gemini
+from llm_client import LLMUnavailable, ask_llm
 
 logger = logging.getLogger("aegis.recon")
 
@@ -403,7 +404,7 @@ def _gemini_analysis(routes: list[dict]) -> dict:
         '{"method": "POST", "path": "/api/payment", "reason": "short explanation"}. '
         "Return only the JSON object, with no markdown."
     )
-    return _extract_json(ask_gemini(prompt))
+    return _extract_json(ask_llm(prompt))
 
 
 def _heuristic_analysis(routes: list[dict], reason: str) -> dict:
@@ -459,7 +460,8 @@ class ReconAgent:
 
     def run(self) -> dict:
         root = self.repo_path
-        files = list(_iter_files(root))
+        patterns = load_aegisignore(root)
+        files = [f for f in _iter_files(root) if not is_ignored(_rel(root, f), patterns)]
         contents = {f: _read(f) for f in files if f.suffix.lower() in CODE_EXTS}
         stack = detect_stack(root, files, contents)
         routes = discover_routes(root, contents)
@@ -473,7 +475,7 @@ class ReconAgent:
         if routes:
             try:
                 analysis, gemini_used = _gemini_analysis(routes), True
-            except GeminiUnavailable as exc:
+            except LLMUnavailable as exc:
                 analysis = _heuristic_analysis(routes, str(exc))
             except Exception as exc:  # noqa: BLE001 - network/quota/parse errors must not abort the scan
                 logger.warning("Gemini analysis failed: %s", exc)

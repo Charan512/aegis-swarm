@@ -13,10 +13,16 @@ DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./aegis.db")
 # Resolve relative sqlite paths against backend/ so the DB location doesn't depend on the cwd.
 if DATABASE_URL.startswith("sqlite:///./"):
     DATABASE_URL = "sqlite:///" + (BACKEND_DIR / DATABASE_URL[len("sqlite:///./"):]).as_posix()
+elif DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = "postgresql+psycopg://" + DATABASE_URL[len("postgres://"):]
+elif DATABASE_URL.startswith("postgresql://"):
+    DATABASE_URL = "postgresql+psycopg://" + DATABASE_URL[len("postgresql://"):]
 
+_is_sqlite = DATABASE_URL.startswith("sqlite")
 engine = create_engine(
     DATABASE_URL,
-    connect_args={"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {},
+    connect_args={"check_same_thread": False} if _is_sqlite else {},
+    pool_pre_ping=not _is_sqlite,
 )
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 Base = declarative_base()
@@ -39,7 +45,8 @@ def init_db() -> None:
 
 # create_all never alters an existing table, so columns added to a model later are added here.
 NEW_COLUMNS = {
-    "findings": {"fix_before": "TEXT", "fix_after": "TEXT", "fix_explanation": "TEXT", "fix_effort": "TEXT"},
+    "projects": {"current_stage": "VARCHAR", "progress_message": "VARCHAR", "source_url": "VARCHAR"},
+    "findings": {"status": "VARCHAR DEFAULT 'open'", "fix_before": "TEXT", "fix_after": "TEXT", "fix_explanation": "TEXT", "fix_effort": "TEXT"},
 }
 
 

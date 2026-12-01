@@ -13,7 +13,7 @@ from agents.sast_agent import _locate, _snippet
 from agents.spec_agent import _redact
 from db.database import SessionLocal
 from db.models import Finding
-from gemini_client import GeminiUnavailable, ask_gemini
+from llm_client import LLMUnavailable, ask_llm
 
 logger = logging.getLogger("aegis.remediation")
 
@@ -122,13 +122,13 @@ class RemediationAgent:
     def _ask(prompt: str) -> str:
         """This call runs right after the scan's other AI calls, so it can hit Groq's per-minute token limit: wait once and retry."""
         try:
-            return ask_gemini(prompt)
-        except GeminiUnavailable as exc:
+            return ask_llm(prompt)
+        except LLMUnavailable as exc:
             if "RateLimitError" not in str(exc):
                 raise
             logger.warning("Rate limited; retrying once in %ss", RETRY_WAIT_SECONDS)
             time.sleep(RETRY_WAIT_SECONDS)
-            return ask_gemini(prompt)
+            return ask_llm(prompt)
 
     def _load(self) -> list[dict]:
         with SessionLocal() as db:
@@ -200,7 +200,7 @@ class RemediationAgent:
 
         try:
             suggestions = parse_json_list(self._ask(_build_prompt(items)), "fixes")
-        except GeminiUnavailable as exc:
+        except LLMUnavailable as exc:
             logger.warning("AI unavailable, no fix suggestions: %s", exc)
             return {**result, "skipped": True, "reason": "AI provider unavailable"}
         except Exception as exc:  # noqa: BLE001 - quota, network and parse errors all just mean "no suggestions"

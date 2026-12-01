@@ -9,6 +9,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from agents.common import is_ignored, load_aegisignore
 from db.database import SessionLocal
 from db.models import Finding
 
@@ -385,7 +386,8 @@ class DependencyAgent:
         return {"files_found": files, "packages_scanned": packages, "vulnerable_packages": 0, "findings_saved": 1, "skipped": True}
 
     def run(self) -> dict:
-        files = find_dependency_files(self.root)
+        patterns = load_aegisignore(self.root)
+        files = [f for f in find_dependency_files(self.root) if not is_ignored(f.relative_to(self.root).as_posix(), patterns)]
         if not files:
             return self._skipped("no dependency files found", 0)
 

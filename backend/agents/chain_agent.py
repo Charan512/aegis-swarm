@@ -6,7 +6,7 @@ from pathlib import Path
 from agents.sast_agent import _locate, _snippet
 from db.database import SessionLocal
 from db.models import AttackChain, Finding
-from gemini_client import GeminiUnavailable, ask_gemini
+from llm_client import LLMUnavailable, ask_llm
 
 logger = logging.getLogger("aegis.chain")
 
@@ -272,10 +272,10 @@ class ChainAgent:
 
         gemini_used, dropped = False, 0
         try:
-            candidates = _parse_chains(ask_gemini(_build_prompt(pack)))
+            candidates = _parse_chains(ask_llm(_build_prompt(pack)))
             chains, dropped = _finalize(candidates, by_id)
             gemini_used = True
-        except GeminiUnavailable as exc:
+        except LLMUnavailable as exc:
             logger.warning("Gemini unavailable, using rule-based chains: %s", exc)
             chains, dropped = _finalize(_rule_based_chains(findings), by_id, FALLBACK_NOTE)
         except Exception as exc:  # noqa: BLE001 - network, quota and parse errors degrade gracefully
